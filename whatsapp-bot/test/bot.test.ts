@@ -566,6 +566,32 @@ test("outbox waits for a file that may still be being written", async () => {
   assert.ok(fs.existsSync(path.join(dir, "half.json")));
 });
 
+test("outbox isn't stalled by a WhatsApp call that never answers", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "outbox-"));
+  const sent: string[] = [];
+  const audit = new MemoryAuditLog();
+  let hang = true;
+  const outbox = new Outbox(dir, {
+    async resolve() { return { chatId: "1@s.whatsapp.net", name: "Leo" }; },
+    sendText(_chatId, text) {
+      if (hang) return new Promise<void>(() => {});
+      sent.push(text);
+      return Promise.resolve();
+    },
+    fallbackChatId: "1@s.whatsapp.net",
+    audit,
+    callTimeoutMs: 50,
+  });
+  fs.writeFileSync(path.join(dir, "a.json"), JSON.stringify(msg("Leo", "first")));
+  await outbox.check();
+  assert.ok(audit.entries.some((e) => e.event === "outbox_send_error" && /didn't answer/.test(String(e.error))));
+  assert.ok(fs.existsSync(path.join(dir, "a.json")), "kept for a retry");
+  hang = false;
+  await outbox.check();
+  assert.deepEqual(sent, ["first"]);
+  assert.ok(fs.existsSync(path.join(dir, "sent", "a.json")));
+});
+
 test("outbox keeps the file and retries when WhatsApp is down", async () => {
   const { dir, sent, outbox, drop, state } = outboxSetup({ failSend: true });
   drop("a.json", msg("Leo"));
@@ -893,6 +919,45 @@ test("quant: records by date, alerts filters, CSV quoting", async () => {
   assert.equal(quant.alerts({ level: "error" }).length, 1);
   assert.equal(quant.alerts({ contains: "error 110" }).length, 1);
   assert.equal(quant.alerts({ since: "2026-12-01T16:00:00+08:00" }).length, 1);
+});
+
+test("quant: positions file, dated copies, summary in status, and missing or stale files", async () => {
+  const { dir, quant } = await tempQuant();
+  const none: any = quant.positions();
+  assert.match(none.note, /No live\\positions\.json yet/);
+  const snap = {
+    time: "2026-12-01T16:15:02", stage: "close", orders_sent: false, note: "SEND_ORDERS is off",
+    account: { broker: "ib", net_liquidation_usd: 1000000, maint_margin_usd: 0, margin_use: 0 },
+    gross_usd: 300000, net_usd: 300000, gross_pct_of_nav: 0.3, net_pct_of_nav: 0.3, reconciled: true, reconcile_breaks: [],
+    symbols: [{ symbol: "HK.01810", target_qty: 8000, books_qty: 0, ib_qty: 0, books_minus_ib: 0, value_usd: 300000, pct_of_nav: 0.3 }],
+    strategies: [{ strategy: "ccass_holder_flow_01810", symbol: "HK.01810", target_qty: 8000, book_qty: 0, last_signal: "entry" }],
+  };
+  const live = path.join(dir, "live");
+  fs.mkdirSync(path.join(live, "positions"));
+  fs.writeFileSync(path.join(live, "positions.json"), JSON.stringify(snap));
+  fs.writeFileSync(path.join(live, "positions", "2026-12-01.json"), JSON.stringify(snap));
+  fs.writeFileSync(path.join(live, "positions", "2026-11-30.json"), JSON.stringify({ ...snap, time: "2026-11-30T16:15:00", symbols: [] }));
+  const now = new Date("2026-12-01T09:00:00Z");
+  fs.utimesSync(path.join(live, "positions.json"), now, now);
+  const p: any = quant.positions();
+  assert.equal(p.stage, "close");
+  assert.equal(p.symbols[0].target_qty, 8000);
+  assert.equal(p.strategies[0].last_signal, "entry");
+  assert.equal(p.stale_note, undefined);
+  assert.deepEqual(p.other_dates, ["2026-12-01", "2026-11-30"]);
+  const old: any = quant.positions("2026-11-30");
+  assert.equal(old.time, "2026-11-30T16:15:00");
+  assert.deepEqual(old.other_dates, ["2026-12-01"]);
+  assert.match(quant.positions("2026-01-01").note as string, /No positions file/);
+  assert.throws(() => quant.positions("1 Dec"), /YYYY-MM-DD/);
+  const s: any = await quant.status();
+  assert.equal(s.positions.reconciled, true);
+  assert.deepEqual(s.positions.symbols, [{ symbol: "HK.01810", target_qty: 8000, ib_qty: 0, value_usd: 300000, pct_of_nav: 0.3 }]);
+  const weekAgo = new Date("2026-11-24T09:00:00Z");
+  fs.utimesSync(path.join(live, "positions.json"), weekAgo, weekAgo);
+  assert.match((quant.positions() as any).stale_note, /more than a day old/);
+  fs.writeFileSync(path.join(live, "positions.json"), "{half");
+  assert.throws(() => quant.positions(), /not valid JSON/);
 });
 
 test("quant: OMS database is read-only and files outside or secret are refused", async () => {

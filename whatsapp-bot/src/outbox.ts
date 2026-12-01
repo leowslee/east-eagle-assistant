@@ -30,6 +30,17 @@ export interface OutboxDeps {
   /** Other chats (names, as for "to") a message should also go to. */
   alsoTo?(msg: OutboxMessage): string[];
   audit: AuditLog;
+  /** How long one WhatsApp call (finding a chat, sending) may take before it counts as failed. Default 90 s. */
+  callTimeoutMs?: number;
+}
+
+/** Rejects if the promise hasn't settled in time, so a WhatsApp call that never answers can't stall the outbox. */
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} didn't answer within ${Math.round(ms / 1000)} s`)), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
 
 // A file that doesn't parse yet may still be being written; give it this long before calling it broken.
@@ -95,16 +106,17 @@ export class Outbox {
     this.posted.set(name, done);
     try {
       for (const to of names) {
-        const target = await this.deps.resolve(to);
+        const limit = this.deps.callTimeoutMs ?? 90_000;
+        const target = await withTimeout(this.deps.resolve(to), limit, "Finding the chat");
         if (target) {
           if (done.has(target.chatId)) continue;
-          await this.deps.sendText(target.chatId, msg.text);
+          await withTimeout(this.deps.sendText(target.chatId, msg.text), limit, "WhatsApp");
           done.add(target.chatId);
           this.deps.audit.record("outbox_sent", { file: name, id: msg.id, source: msg.source, level: msg.level, to: target.name, chatId: target.chatId, text: msg.text });
         } else {
           if (done.has(`unknown:${to}`)) continue;
           const why = `I couldn't post this to "${to}": that isn't a staff member's name or a group I'm in.`;
-          await this.deps.sendText(this.deps.fallbackChatId, `${why}\n\nFrom ${msg.source || "the outbox"}${msg.level ? ` (${msg.level})` : ""}:\n${msg.text}`);
+          await withTimeout(this.deps.sendText(this.deps.fallbackChatId, `${why}\n\nFrom ${msg.source || "the outbox"}${msg.level ? ` (${msg.level})` : ""}:\n${msg.text}`), limit, "WhatsApp");
           done.add(`unknown:${to}`);
           this.deps.audit.record("outbox_unknown_target", { file: name, id: msg.id, source: msg.source, to, text: msg.text });
         }
@@ -122,7 +134,7 @@ export class Outbox {
 
   private async tellFallback(text: string): Promise<void> {
     try {
-      await this.deps.sendText(this.deps.fallbackChatId, text);
+      await withTimeout(this.deps.sendText(this.deps.fallbackChatId, text), this.deps.callTimeoutMs ?? 90_000, "WhatsApp");
     } catch (err) {
       this.deps.audit.record("error", { where: "outbox", error: String(err) });
     }

@@ -1,6 +1,6 @@
 // Read-only window on Leo's quant trading program (repo quant-platform, run_live.py on this PC):
 // is the live runner up, is it connected to the paper IB Gateway, its settings, the live strategy list,
-// the latest daily records (books vs IB, account), the OMS database and the program's WhatsApp alerts.
+// the latest daily records (books vs IB, account), the live positions file, the OMS database and the program's WhatsApp alerts.
 //
 // Nothing here can place, change or cancel an order. The OMS database is opened read-only and only SELECT
 // queries are run, and the only commands run are "netstat" and "tasklist", which just list connections and
@@ -239,6 +239,73 @@ export class Quant {
     };
   }
 
+  /** Dates (YYYY-MM-DD) that have a saved positions snapshot in live\positions, newest first. */
+  positionDates(): string[] {
+    try {
+      return fs.readdirSync(this.live("positions"))
+        .map((n) => /^(\d{4}-\d{2}-\d{2})\.json$/.exec(n)?.[1])
+        .filter((d): d is string => Boolean(d))
+        .sort()
+        .reverse();
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * The live portfolio's positions from live\positions.json (latest) or live\positions\<date>.json, written by
+   * run_live.py after 15:50 (stage "targets") and 16:15 (stage "close") each trading day: per stock target / books /
+   * IB quantities, USD value and % of NetLiq, per strategy target and book, the account and the reconciliation.
+   */
+  positions(date?: string): Record<string, unknown> {
+    if (date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new QuantError("Give the date as YYYY-MM-DD.");
+    const file = date ? this.live("positions", `${date}.json`) : this.live("positions.json");
+    const others = this.positionDates().filter((d) => d !== date).slice(0, 10);
+    const text = this.readText(file);
+    if (text === undefined) {
+      return {
+        note: date
+          ? `No positions file for ${date}.`
+          : "No live\\positions.json yet. run_live.py writes it after 15:50 and 16:15 each trading day (from quant-platform PR #85 on; it needs that update and a restart of run_live.py).",
+        other_dates: others,
+      };
+    }
+    let snap: Record<string, unknown>;
+    try {
+      snap = JSON.parse(text);
+    } catch {
+      throw new QuantError("The positions file couldn't be read (not valid JSON). Try again in a moment.");
+    }
+    const modified = fs.statSync(file).mtime;
+    const ageHours = (this.now().getTime() - modified.getTime()) / 3600_000;
+    return {
+      file: path.relative(this.dir, file),
+      file_modified: modified.toISOString(),
+      age_hours: Math.round(ageHours * 10) / 10,
+      ...(!date && ageHours > 30 ? { stale_note: "This file is more than a day old: run_live.py may not have run since (holiday, weekend, or the runner is down - check quant_status)." } : {}),
+      other_dates: others,
+      ...snap,
+    };
+  }
+
+  /** A short summary of the latest positions file, for status(). */
+  private positionsSummary(): Record<string, unknown> {
+    try {
+      const p = this.positions();
+      if (!("symbols" in p)) return p;
+      const symbols = (p.symbols as Record<string, unknown>[]) ?? [];
+      return {
+        time: p.time, stage: p.stage, orders_sent: p.orders_sent, age_hours: p.age_hours, ...(p.stale_note ? { stale_note: p.stale_note } : {}),
+        reconciled: p.reconciled, reconcile_breaks: p.reconcile_breaks,
+        gross_usd: p.gross_usd, net_usd: p.net_usd, gross_pct_of_nav: p.gross_pct_of_nav, net_pct_of_nav: p.net_pct_of_nav,
+        symbols: symbols.map((s) => ({ symbol: s.symbol, target_qty: s.target_qty, ib_qty: s.ib_qty, value_usd: s.value_usd, pct_of_nav: s.pct_of_nav })),
+        more: "quant_positions has the per-strategy detail.",
+      };
+    } catch (err) {
+      return { error: (err as Error).message };
+    }
+  }
+
   /** The trading program's own WhatsApp alerts (from Eileen's outbox sent and failed folders), newest first. */
   alerts(opts: { since?: string; level?: string; contains?: string; max?: number } = {}): Record<string, unknown>[] {
     if (!this.outboxDir) return [];
@@ -306,6 +373,7 @@ export class Quant {
       strategy_id: s.strategy_id, strategy: s.strategy, code: s.code, capital_usd: s.capital_usd, start_date: s.start_date, enabled: s.enabled,
     }));
     const rec = this.records();
+    out.positions = this.positionsSummary();
     out.latest_records = rec.date ? { date: rec.date, strategies: rec.strategies, ib_account: rec.ib_account, ib_positions: rec.ib_positions } : rec;
     const today = new Date(this.now().getTime() + 8 * 3600_000).toISOString().slice(0, 10);
     try {
