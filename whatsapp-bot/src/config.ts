@@ -61,6 +61,12 @@ export interface Config {
   // Phone numbers allowed to APPROVE/REJECT trading orders (in a private chat or the outboxDefaultTo group).
   // Empty means the approvers list. Being here gives no say over the assistant's own YES approvals.
   orderApprovers: string[];
+  // Leo's quant trading program (quant-platform, run_live.py) on this PC, which the assistant can look at
+  // read-only: runner and IB status, settings, live strategies, daily records, OMS database, alerts.
+  // Empty turns it off; a folder that doesn't exist does too.
+  quantDir: string;
+  // Phone numbers allowed to ask about the quant program. Empty means everyone on the staff list.
+  quantReaders: string[];
   // Reports the assistant posts in a group at set times (Hong Kong time).
   schedules: Schedule[];
 }
@@ -90,6 +96,8 @@ const DEFAULTS: Omit<Config, "staff" | "approvers"> = {
   outboxDefaultTo: "",
   orderInboxDir: "",
   orderApprovers: [],
+  quantDir: "C:\\Users\\Leo\\Documents\\GitHub\\quant-platform",
+  quantReaders: [],
   schedules: [],
 };
 
@@ -101,6 +109,7 @@ export function loadConfig(file = "config.json"): Config {
   config.staff = config.staff.map((s) => ({ name: s.name, phone: digitsOnly(s.phone) }));
   config.approvers = config.approvers.map(digitsOnly);
   config.orderApprovers = config.orderApprovers.length ? config.orderApprovers.map(digitsOnly) : config.approvers;
+  config.quantReaders = config.quantReaders.length ? config.quantReaders.map(digitsOnly) : config.staff.map((s) => s.phone);
   config.emailReaders = config.emailReaders.length ? config.emailReaders.map(digitsOnly) : config.approvers;
   config.emailAlerts = { ...DEFAULTS.emailAlerts, ...config.emailAlerts };
   config.emailAlerts.everyMinutes = Math.max(1, Number(config.emailAlerts.everyMinutes) || 5);
