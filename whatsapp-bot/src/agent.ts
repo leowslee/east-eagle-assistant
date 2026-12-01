@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Pms } from "./pms.js";
+import { QuantError, type Quant } from "./quant.js";
 import type { Skills } from "./skills.js";
 import { describeTiming, MAX_TASKS_PER_CHAT, timingProblem, type TaskStore } from "./schedule.js";
 import type { Conversation, Store } from "./store.js";
@@ -84,6 +85,7 @@ const APPROVER_ASKS_IS_YES = new Set(["post_to_group", "save_email_attachment"])
 const RECORD_TOOLS = new Set(["add_record", "fill_word_form"]);
 const TASK_TOOLS = new Set(["schedule_task", "list_scheduled_tasks", "cancel_scheduled_task"]);
 const MAIL_TOOLS = new Set(["search_email", "read_email", "email_attachment"]);
+const QUANT_TOOLS = new Set(["quant_status", "quant_records", "quant_alerts", "quant_oms_query", "quant_files"]);
 const FOLDER_PROP = { type: "string", enum: ["inbox", "all", "sent"], description: "inbox (default), all (All Mail, including archived) or sent." } as const;
 
 // Anthropic-hosted web tools: they run on Anthropic's side, so there is nothing to execute here.
@@ -132,6 +134,67 @@ const MAIL_TOOL_DEFS: Anthropic.Beta.BetaTool[] = [
         start_char: { type: "integer", minimum: 0 },
       },
       required: ["uid", "attachment", "action"],
+      additionalProperties: false,
+    },
+  },
+];
+
+// Read-only tools for the quant trading program. There is deliberately no tool that places, changes or cancels orders.
+const QUANT_TOOL_DEFS: Anthropic.Beta.BetaTool[] = [
+  {
+    name: "quant_status",
+    description:
+      "Check Leo's quant trading program (run_live.py, paper trading on IB) right now: whether the live runner is running and connected to the paper IB Gateway, whether the Gateway is up, the manual stop, key settings (PAPER_ONLY, SEND_ORDERS, KILL_SWITCH, IB port), the live strategy list, the latest daily records (strategy P&L and drawdown, IB account, IB positions), today's OMS orders and risk events, and the latest alerts. Start here for any question about the program.",
+    input_schema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "quant_records",
+    description:
+      "The quant program's daily records for one day (written at 16:15 HK time each trading day): strategy books (positions, P&L, drawdown), IB positions, IB account (NetLiq, margin) and the day's targets. Leave out date for the latest.",
+    input_schema: {
+      type: "object",
+      properties: { date: { type: "string", description: "YYYY-MM-DD" } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "quant_alerts",
+    description:
+      "The quant program's own WhatsApp alerts (fills, cancels, rejects, IB disconnects, limit breaches, approval requests, daily summaries), newest first.",
+    input_schema: {
+      type: "object",
+      properties: {
+        since: { type: "string", description: "ISO date or time, e.g. 2026-12-01 or 2026-12-01T15:00+08:00" },
+        level: { type: "string", enum: ["info", "warning", "error"] },
+        contains: { type: "string", description: "Only alerts whose text contains this." },
+        max: { type: "number", description: "Default 20, at most 100." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "quant_oms_query",
+    description:
+      "Run one read-only SQL SELECT on the OMS database (live\\oms.sqlite). Tables: strategies(strategy_id, capital_usd, insample_mdd, enabled, peak_equity_usd, max_drawdown), books(strategy_id, symbol, qty, avg_cost, realized, costs, netting_saving), targets(time, strategy_id, symbol, target_qty, ref_price, reason), orders(oms_order_id, time, broker, symbol, side, qty, order_type, limit_price, status, filled_qty, avg_fill_price, broker_order_id, reason), fills(time, oms_order_id, symbol, side, qty, price, commission, broker_order_id, exec_id), allocations(time, oms_order_id, strategy_id, symbol, qty, price, cost, saving), broker_snapshots(time, broker, net_liquidation, gross_position_value, init_margin, maint_margin, excess_liquidity), risk_events(time, level, symbol, strategy_id, message). Times are text 'YYYY-MM-DD HH:MM:SS' in HK time. At most 200 rows.",
+    input_schema: {
+      type: "object",
+      properties: { sql: { type: "string" } },
+      required: ["sql"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "quant_files",
+    description:
+      "List or read files in the quant-platform folder (read-only), e.g. settings.py, run_live.py, live/strategies.csv, live/live_settings.json, live/rebalance.json, live/logs, strategy code in quant/strategies, portfolio reports. Paths are relative to the quant-platform folder. Secrets (local_settings.py) can't be read.",
+    input_schema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "read"] },
+        path: { type: "string", description: "Relative path; '' for the top folder." },
+        start_char: { type: "number", description: "For long files, where to continue reading." },
+      },
+      required: ["action"],
       additionalProperties: false,
     },
   },
@@ -381,7 +444,19 @@ Your mailbox (${mail.address}):
 `;
 }
 
-function systemPrompt(config: Config, drive: Drive, skills?: Skills, mail?: MailReader): string {
+function quantSection(quant?: Quant): string {
+  if (!quant) return "";
+  return `
+Leo's quant trading program (you oversee it, read-only):
+- The program is quant-platform (${quant.dir}): run_live.py trades the strategies in live\\strategies.csv on an Interactive Brokers *paper* account through IB Gateway (port 4002; the live Gateway on 4001 feeds the PMS and is not the program's). Each trading day it acts at 15:50 HK time, cancels anything unfilled at 15:58 and reconciles and reports at 16:15. It sends its alerts to the "East Eagle Quant Trading" group through you.
+- For any question about it (is it running, is IB connected, parameters, positions, P&L, drawdown, NetLiq or margin, orders, errors), check with your quant tools first: quant_status for the overview, then quant_records, quant_alerts, quant_oms_query or quant_files for detail. Say when the figures are from (records are end of day; a record from an earlier day is not today's).
+- Strategy parameters are the params column of live\\strategies.csv (a settings line like holding_days=20|stop_loss_atr=2); explain them plainly. The quant-platform skill, if you have it, explains the strategies, the OMS limits and the runner.
+- If the runner isn't running, isn't connected to the paper Gateway, or the records show a reconcile break or an error, say so plainly first.
+- You can only look. You can't place, change or cancel orders, change settings, start or stop the runner, or create the STOP file, and you must not try. If someone asks for that, tell them only Leo can, on the office PC. Leo's APPROVE/REJECT replies to approval requests are handled separately and still work.
+`;
+}
+
+function systemPrompt(config: Config, drive: Drive, skills?: Skills, mail?: MailReader, quant?: Quant): string {
   return `You are ${config.assistantName}, the AI assistant of East Eagle Asset Management Limited, a Hong Kong asset manager licensed by the Securities and Futures Commission (SFC). Colleagues talk to you in WhatsApp group chats and private chats. You can search and read the company network drive, send files from it into the chat, search the web${config.emailFrom ? `, and send email from ${config.emailFrom} with an approver's YES` : ""}${mail ? ", and read your own email inbox" : ""}.
 
 Your roles at East Eagle:
@@ -400,7 +475,7 @@ How to work:
 - Send a file with send_file only when someone asks for the file. Everyone in the chat receives it.
 - You can post in another WhatsApp group you belong to with post_to_group when someone asks you to. Show what you posted (or that it is waiting for approval) in your reply.
 - Times are Hong Kong time unless someone says otherwise.
-${skillsSection(skills)}${emailSection(config, mail)}
+${skillsSection(skills)}${emailSection(config, mail)}${quantSection(quant)}
 Live P&L (the PMS):
 - For the fund's P&L, positions or Greeks *right now*, use pms_live: it reads the same numbers the PMS page shows. "P&L since the US close" is totals.pnl_us; say the as_of time and the cut-off (pnl_cutoff) it is measured from, and mention any data warnings it reports (Bloomberg or IB live not connected, lines without a price). For a past day, use the CDF PMS records in X:\\Trading\\CDF Position instead.
 - If the PMS doesn't answer, say so; don't guess numbers.
@@ -458,8 +533,9 @@ export class Assistant {
     private pms?: Pms,
     private skills?: Skills,
     private mail?: MailReader,
+    private quant?: Quant,
   ) {
-    this.system = systemPrompt(config, drive, skills, mail);
+    this.system = systemPrompt(config, drive, skills, mail, quant);
   }
 
   /** Handles messages for one chat in order, so replies don't overlap. */
@@ -652,7 +728,7 @@ export class Assistant {
       model: this.config.model,
       max_tokens: 16000,
       system: this.system,
-      tools: [...TOOLS, ...(this.mail ? MAIL_TOOL_DEFS : []), ...(this.config.webSearch ? WEB_TOOLS : [])],
+      tools: [...TOOLS, ...(this.mail ? MAIL_TOOL_DEFS : []), ...(this.quant ? QUANT_TOOL_DEFS : []), ...(this.config.webSearch ? WEB_TOOLS : [])],
       messages,
       thinking: { type: "adaptive" },
       output_config: { effort: this.config.effort },
@@ -671,6 +747,7 @@ export class Assistant {
     if (CHANGE_TOOLS.has(use.name)) return this.requestApproval(use.name, input, msg, who);
     if (TASK_TOOLS.has(use.name)) return this.taskTool(use.name, input, msg, who);
     if (MAIL_TOOLS.has(use.name)) return this.mailTool(use.name, input, msg, who);
+    if (QUANT_TOOLS.has(use.name)) return this.quantTool(use.name, input, msg, who);
     try {
       let output: unknown;
       switch (use.name) {
@@ -715,6 +792,47 @@ export class Assistant {
     } catch (err) {
       const message = err instanceof DriveError ? err.message : `Tool error: ${String(err)}`;
       this.audit.record("tool_error", { ...who, tool: use.name, input, error: message });
+      return { content: message, is_error: true };
+    }
+  }
+
+  private canReadQuant(msg: Incoming): boolean {
+    if (msg.scheduled) return msg.scheduled.id === "config" || this.config.quantReaders.includes(msg.scheduled.createdByPhone ?? "");
+    return Boolean(msg.senderPhone) && this.config.quantReaders.includes(msg.senderPhone);
+  }
+
+  private async quantTool(name: string, input: Record<string, any>, msg: Incoming, who: Record<string, string>): Promise<{ content: string; is_error?: boolean }> {
+    if (!this.quant) return { content: "The quant trading program isn't set up on this computer (quantDir in config.json).", is_error: true };
+    if (!this.canReadQuant(msg)) {
+      this.audit.record("quant_refused", { ...who, tool: name, input });
+      return { content: `Not allowed: ${msg.senderName} isn't one of the people who may ask about the quant trading program. Tell them to ask Leo.`, is_error: true };
+    }
+    try {
+      let output: unknown;
+      switch (name) {
+        case "quant_status":
+          output = await this.quant.status();
+          break;
+        case "quant_records":
+          output = this.quant.records(input.date ? String(input.date) : undefined);
+          break;
+        case "quant_alerts":
+          output = this.quant.alerts({ since: input.since, level: input.level, contains: input.contains, max: input.max });
+          break;
+        case "quant_oms_query":
+          output = await this.quant.query(String(input.sql ?? ""));
+          break;
+        case "quant_files":
+          output = input.action === "read" ? this.quant.read(String(input.path ?? ""), Number(input.start_char ?? 0)) : this.quant.list(String(input.path ?? ""));
+          break;
+        default:
+          return { content: `Unknown tool ${name}`, is_error: true };
+      }
+      this.audit.record("quant_read", { ...who, tool: name, input });
+      return { content: JSON.stringify(output) };
+    } catch (err) {
+      const message = err instanceof QuantError ? err.message : `Tool error: ${String(err)}`;
+      this.audit.record("tool_error", { ...who, tool: name, input, error: message });
       return { content: message, is_error: true };
     }
   }

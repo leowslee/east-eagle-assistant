@@ -53,6 +53,8 @@ function config(root: string): Config {
     outboxDefaultTo: "",
     orderInboxDir: "",
     orderApprovers: [],
+    quantDir: "",
+    quantReaders: ["85290000001"],
     schedules: [{ name: "Morning", group: "Ops team", time: "08:30", days: ["mon", "tue", "wed", "thu", "fri"], prompt: "Summarise positions" }],
   };
 }
@@ -806,4 +808,129 @@ test("mailbox: attachment names, safe file names, and alert filters", async () =
   assert.ok(!alertMatches(alert, { ...m, from: "spam@x.com" }));
   assert.ok(alertMatches({ ...alert, from: [], subjectContains: [] }, { ...m, from: "anyone@x.com" }));
   assert.match(alertText("eileen@example.com", [m]), /CDF NAV Pack[\s\S]*Attachments: a\.pdf/);
+});
+
+// Quant trading program (read-only) --------------------------------------------------------------
+
+async function tempQuant() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "quant-"));
+  const live = path.join(dir, "live");
+  fs.mkdirSync(path.join(live, "records"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "settings.py"), "PAPER_ONLY = True                   # Leo's rule\nSEND_ORDERS = False\nIB_PORT = 4002   # paper\nALERT_TO = None\nHKFDB_TOKEN = 'x'\n");
+  fs.writeFileSync(path.join(dir, "local_settings.py"), "HKFDB_TOKEN = 'secret-token'\n");
+  fs.writeFileSync(path.join(live, "strategies.csv"),
+    'strategy_id,strategy,code,params,capital_usd,insample_mdd,start_date,enabled\nccass_holder_flow_01810,ccass_holder_flow,01810,"ccass_id=C00019|holding_days=20",333000,18,2026-11-17,TRUE\n');
+  fs.writeFileSync(path.join(live, "records", "2026-11-28_strategies.csv"), "strategy,pnl_usd,max_drawdown\nold,1,0\n");
+  fs.writeFileSync(path.join(live, "records", "2026-11-30_strategies.csv"), "strategy,pnl_usd,max_drawdown\nccass_holder_flow_01810,-1234.5,0.02\n");
+  fs.writeFileSync(path.join(live, "records", "2026-11-30_ib_account.csv"), "net_liquidation,margin_use\n1001234,0.12\n");
+  fs.writeFileSync(path.join(live, "run_live.lock"), "4242");
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(live, "oms.sqlite"));
+  db.exec("create table orders (oms_order_id text, time text, broker text, symbol text, side text, qty real, order_type text, limit_price real, status text, filled_qty real, avg_fill_price real, broker_order_id text, reason text);");
+  db.exec("create table risk_events (time text, level text, symbol text, strategy_id text, message text);");
+  db.exec("insert into orders values ('O1', '2026-12-01 15:54:00', 'ib', 'HK.01810', 'SELL', 1000, 'LMT', 40.123, 'rejected', 0, 0, '', 'IB Error 110');");
+  db.close();
+  const outbox = fs.mkdtempSync(path.join(os.tmpdir(), "outbox-"));
+  fs.mkdirSync(path.join(outbox, "sent"));
+  const msg = (id: string, time: string, source: string, level: string, text: string) =>
+    fs.writeFileSync(path.join(outbox, "sent", `${id}.json`), JSON.stringify({ id, time, source, to: "", level, text }));
+  msg("a", "2026-12-01T15:54:10+08:00", "quant-platform live", "error", "OMS REJECTED: HK.01810 SELL 1,000: IB Error 110 price does not conform");
+  msg("b", "2026-12-01T16:15:00+08:00", "quant-platform live", "info", "Daily summary 2026-12-01");
+  msg("c", "2026-12-01T16:20:00+08:00", "other program", "info", "not quant");
+  const run = async (cmd: string, args: string[]) => {
+    if (cmd === "tasklist") return args[1] === "PID eq 4242" ? '"python.exe","4242","Console","1","250,000 K"\r\n' : "INFO: No tasks are running";
+    if (cmd === "netstat") return [
+      "  Proto  Local Address          Foreign Address        State           PID",
+      "  TCP    127.0.0.1:4001         0.0.0.0:0              LISTENING       100",
+      "  TCP    127.0.0.1:4002         0.0.0.0:0              LISTENING       200",
+      "  TCP    127.0.0.1:4002         127.0.0.1:55000        ESTABLISHED     200",
+      "  TCP    127.0.0.1:55000        127.0.0.1:4002         ESTABLISHED     4242",
+    ].join("\r\n");
+    throw new Error(`unexpected ${cmd}`);
+  };
+  const { Quant } = await import("../src/quant.js");
+  return { dir, outbox, quant: new Quant({ dir, outboxDir: outbox, run, now: () => new Date("2026-12-01T09:00:00Z") }) };
+}
+
+test("quant: status shows runner, IB connection, settings, records and alerts", async () => {
+  const { quant } = await tempQuant();
+  const s: any = await quant.status();
+  assert.equal(s.runner.running, true);
+  assert.equal(s.runner.pid, 4242);
+  assert.equal(s.runner.paper_gateway_listening, true);
+  assert.equal(s.runner.live_gateway_4001_listening, true);
+  assert.equal(s.runner.runner_connected_to_gateway, true);
+  assert.equal(s.runner.stop_file, false);
+  assert.deepEqual(s.settings, { PAPER_ONLY: "True", SEND_ORDERS: "False", IB_PORT: "4002", ALERT_TO: "None" });
+  assert.equal(s.live_strategies[0].code, "01810");
+  assert.equal(s.latest_records.date, "2026-11-30");
+  assert.equal(s.latest_records.ib_account[0].net_liquidation, "1001234");
+  assert.equal(s.oms_today.orders[0].reason, "IB Error 110");
+  assert.deepEqual(s.recent_alerts.map((a: any) => a.text.slice(0, 5)), ["Daily", "OMS R"]);
+});
+
+test("quant: runner down and not connected", async () => {
+  const { dir, outbox } = await tempQuant();
+  const { Quant } = await import("../src/quant.js");
+  const q = new Quant({ dir, outboxDir: outbox, run: async (cmd) => (cmd === "netstat" ? "  TCP    127.0.0.1:4001  0.0.0.0:0  LISTENING  100" : "INFO: No tasks are running") });
+  const r: any = await q.runner();
+  assert.equal(r.running, false);
+  assert.equal(r.paper_gateway_listening, false);
+  assert.equal(r.runner_connected_to_gateway, false);
+  fs.rmSync(path.join(dir, "live", "run_live.lock"));
+  fs.writeFileSync(path.join(dir, "live", "STOP"), "");
+  const r2: any = await q.runner();
+  assert.equal(r2.running, false);
+  assert.equal(r2.stop_file, true);
+});
+
+test("quant: records by date, alerts filters, CSV quoting", async () => {
+  const { quant } = await tempQuant();
+  const old: any = quant.records("2026-11-28");
+  assert.equal(old.strategies[0].strategy, "old");
+  assert.equal(old.ib_account, "missing");
+  assert.equal(quant.strategies()[0].params, "ccass_id=C00019|holding_days=20");
+  assert.equal(quant.alerts({ level: "error" }).length, 1);
+  assert.equal(quant.alerts({ contains: "error 110" }).length, 1);
+  assert.equal(quant.alerts({ since: "2026-12-01T16:00:00+08:00" }).length, 1);
+});
+
+test("quant: OMS database is read-only and files outside or secret are refused", async () => {
+  const { dir, quant } = await tempQuant();
+  const r: any = await quant.query("select symbol, status from orders");
+  assert.deepEqual(r.rows, [{ symbol: "HK.01810", status: "rejected" }]);
+  for (const bad of ["delete from orders", "select 1; delete from orders", "update orders set qty = 0", "with x as (select 1) delete from orders", "pragma table_info(orders)"]) {
+    await assert.rejects(quant.query(bad), /Only/);
+  }
+  assert.equal(((await quant.query("select count(*) n from orders")) as any).rows.length, 1);
+  assert.throws(() => quant.read("local_settings.py"), /private/);
+  assert.throws(() => quant.read("../../etc/passwd"), /outside/);
+  assert.throws(() => quant.read("live/oms.sqlite"), /text files/);
+  assert.match(String(quant.read("settings.py").text), /PAPER_ONLY/);
+  const top: any = quant.list("");
+  assert.ok(!top.files.some((f: any) => f.name === "local_settings.py"));
+  assert.ok(top.folders.includes("live"));
+  assert.ok(fs.existsSync(path.join(dir, "live", "oms.sqlite")));
+});
+
+test("agent: quant tools for staff only, and no order tools exist", async () => {
+  const { root } = tempDrive();
+  const { quant } = await tempQuant();
+  const { client, requests } = fakeClaude([
+    { content: [{ type: "tool_use", id: "q1", name: "quant_status", input: {} }], stop_reason: "tool_use" },
+    { content: [{ type: "text", text: "Runner is up." }], stop_reason: "end_turn" },
+    { content: [{ type: "tool_use", id: "q2", name: "quant_status", input: {} }], stop_reason: "tool_use" },
+    { content: [{ type: "text", text: "Sorry." }], stop_reason: "end_turn" },
+  ]);
+  const { messenger } = fakeMessenger();
+  const audit = new MemoryAuditLog();
+  const a = new Assistant(config(root), new Drive([{ name: "X drive", path: root }]), new MemoryStore(), audit, messenger, client,
+    undefined, undefined, undefined, undefined, undefined, quant);
+  await a.handle(incoming("is the live runner ok?", "Leo", "85290000001"));
+  assert.match(requests[1].at(-1).content[0].content, /"runner_connected_to_gateway":true/);
+  await a.handle({ ...incoming("is the runner ok?"), chatId: "other@g.us" });
+  const refused = requests[3].at(-1).content[0];
+  assert.equal(refused.is_error, true);
+  assert.match(refused.content, /Not allowed/);
+  assert.ok(audit.entries.some((e) => e.event === "quant_refused"));
 });

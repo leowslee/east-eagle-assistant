@@ -1,5 +1,6 @@
 // Connects to WhatsApp as a linked device of the assistant's number and answers staff.
 
+import fs from "node:fs";
 import path from "node:path";
 import makeWASocket, {
   DisconnectReason,
@@ -25,6 +26,7 @@ import { alertMatches, alertText, ImapMailReader, MailStateFile } from "./mailbo
 import { isApprovalRequest, OrderBook, parseOrderDecision } from "./inbox.js";
 import { Outbox } from "./outbox.js";
 import { Pms } from "./pms.js";
+import { Quant } from "./quant.js";
 import { Skills } from "./skills.js";
 import { FileStore } from "./store.js";
 
@@ -70,6 +72,10 @@ if (mailReader) {
 const skills = new Skills(config.skills);
 if (config.skills.dir) console.log(`Skills: ${skills.list.map((s) => s.name).join(", ") || "none found"} (from ${config.skills.dir})`);
 
+// Leo's quant trading program, read-only. Off when quantDir is empty or the folder isn't on this PC.
+const quant = config.quantDir && fs.existsSync(config.quantDir) ? new Quant({ dir: config.quantDir, outboxDir: config.outboxDir }) : undefined;
+if (quant) console.log(`Quant trading program: ${quant.dir} (read-only)`);
+
 const tasks = new TaskStore(path.join(config.dataDir, "schedules.json"));
 
 const assistant = new Assistant(config, drive, new FileStore(path.join(config.dataDir, "conversations")), audit, {
@@ -85,7 +91,7 @@ const assistant = new Assistant(config, drive, new FileStore(path.join(config.da
     const match = Object.values(groups).find((g) => g.subject.trim().toLowerCase() === name.trim().toLowerCase());
     return match ? { id: match.id, name: match.subject } : undefined;
   },
-}, undefined, tasks, mailer(), config.pmsUrl ? new Pms(config.pmsUrl) : undefined, skills, mailReader);
+}, undefined, tasks, mailer(), config.pmsUrl ? new Pms(config.pmsUrl) : undefined, skills, mailReader, quant);
 
 async function groupName(jid: string): Promise<string> {
   const cached = groupNames.get(jid);
