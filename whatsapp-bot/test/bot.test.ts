@@ -934,3 +934,45 @@ test("agent: quant tools for staff only, and no order tools exist", async () => 
   assert.match(refused.content, /Not allowed/);
   assert.ok(audit.entries.some((e) => e.event === "quant_refused"));
 });
+
+test("quant: proposed edits are checked; paper/live lines can't change", async () => {
+  const { dir, quant } = await tempQuant();
+  assert.throws(() => quant.prepareEdit({ path: "settings.py", edits: [{ find: "PAPER_ONLY = True", replace: "PAPER_ONLY = False" }] }), /paper\/live/);
+  assert.throws(() => quant.prepareEdit({ path: "settings.py", edits: [{ find: "IB_PORT = 4002", replace: "IB_PORT = 4001" }] }), /paper\/live/);
+  assert.throws(() => quant.prepareEdit({ path: "settings.py", content: "ALERT_TO = 'Leo'\n" }), /paper\/live/); // would drop PAPER_ONLY
+  assert.throws(() => quant.prepareEdit({ path: "settings.py", edits: [{ find: "nope", replace: "x" }] }), /not found/);
+  assert.throws(() => quant.prepareEdit({ path: "local_settings.py", content: "x" }), /private/);
+  assert.throws(() => quant.prepareEdit({ path: "live/oms.sqlite", content: "x" }), /text files/);
+  const r = quant.applyEdit({ path: "settings.py", edits: [{ find: "ALERT_TO = None", replace: "ALERT_TO = 'Leo'" }] }, new Date("2026-12-01T08:30:00Z"));
+  assert.match(fs.readFileSync(path.join(dir, "settings.py"), "utf8"), /ALERT_TO = 'Leo'\nHKFDB/);
+  assert.match(fs.readFileSync(path.join(dir, r.backup!), "utf8"), /ALERT_TO = None/);
+  assert.match(r.backup!, /eileen-backups/);
+});
+
+test("agent: a quant fix waits for Leo's YES, even when Leo asks", async () => {
+  const { root } = tempDrive();
+  const { dir, quant } = await tempQuant();
+  const edit = { path: "live/strategies.csv", edits: [{ find: "333000", replace: "300000" }], reason: "Capital typo." };
+  const { client, requests } = fakeClaude([
+    { content: [{ type: "tool_use", id: "e1", name: "quant_edit_file", input: edit }], stop_reason: "tool_use" },
+    { content: [{ type: "text", text: "Waiting for your YES." }], stop_reason: "end_turn" },
+    { content: [{ type: "tool_use", id: "e2", name: "quant_edit_file", input: { path: "settings.py", edits: [{ find: "SEND_ORDERS = False", replace: "SEND_ORDERS = True" }], reason: "x" } }], stop_reason: "tool_use" },
+    { content: [{ type: "text", text: "Can't." }], stop_reason: "end_turn" },
+  ]);
+  const { sent, messenger } = fakeMessenger();
+  const a = new Assistant(config(root), new Drive([{ name: "X drive", path: root }]), new MemoryStore(), new MemoryAuditLog(), messenger, client,
+    undefined, undefined, undefined, undefined, undefined, quant);
+  await a.handle(incoming("fix the capital", "Leo", "85290000001"));
+  const csv = path.join(dir, "live", "strategies.csv");
+  assert.match(fs.readFileSync(csv, "utf8"), /333000/);
+  const request = sent.find((s) => s.chatId === "85290000001@s.whatsapp.net")!;
+  assert.match(request.text!, /quant trading program[\s\S]*Capital typo[\s\S]*Old:\n333000\nNew:\n300000/);
+  const code = request.text!.match(/YES (\d{4})/)![1];
+  assert.match((await a.handleApproval("85290000001", "Leo", `YES ${code}`))!, /Approved .*Changed quant-platform/);
+  assert.match(fs.readFileSync(csv, "utf8"), /300000/);
+  await a.handle(incoming("turn on orders", "Leo", "85290000001"));
+  const refused = requests[3].at(-1).content[0];
+  assert.equal(refused.is_error, true);
+  assert.match(refused.content, /paper\/live/);
+  assert.equal(sent.filter((s) => s.chatId === "85290000001@s.whatsapp.net" && /Approval needed/.test(s.text ?? "")).length, 1);
+});
