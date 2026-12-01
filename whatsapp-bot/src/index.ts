@@ -4,6 +4,7 @@ import path from "node:path";
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isJidBroadcast,
   isJidGroup,
   isPnUser,
@@ -378,9 +379,20 @@ function startMailAlerts(): void {
   setInterval(check, alert.everyMinutes * 60_000);
 }
 
+// The WhatsApp Web version to announce. WhatsApp turns away out-of-date versions with error 405 and no QR code,
+// so ask WhatsApp itself (web.whatsapp.com) first. The Baileys repo's number can lag behind (1 Dec 2026 outage).
+async function whatsAppVersion(): Promise<[number, number, number]> {
+  const live = await fetchLatestWaWebVersion().catch(() => undefined);
+  if (live?.isLatest) return live.version as [number, number, number];
+  const repo = await fetchLatestBaileysVersion().catch(() => undefined);
+  const version = (repo?.version ?? live?.version) as [number, number, number];
+  console.warn(`Couldn't read WhatsApp's current version; using ${version.join(".")}.`);
+  return version;
+}
+
 async function connect(): Promise<void> {
   const { state, saveCreds } = await useMultiFileAuthState(path.join(config.dataDir, "auth"));
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await whatsAppVersion();
   sock = makeWASocket({ version, auth: state, logger, markOnlineOnConnect: false, syncFullHistory: false });
 
   sock.ev.on("creds.update", saveCreds);
@@ -399,7 +411,7 @@ async function connect(): Promise<void> {
     }
     if (connection === "close") {
       const code = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
-      audit.record("disconnected", { code, error: String(lastDisconnect?.error ?? "") });
+      audit.record("disconnected", { code, version: version.join("."), error: String(lastDisconnect?.error ?? "") });
       if (code === DisconnectReason.loggedOut) {
         console.error(`This computer was unlinked from WhatsApp. Delete the folder ${path.join(config.dataDir, "auth")} and start again to scan a new code.`);
         process.exit(1);
