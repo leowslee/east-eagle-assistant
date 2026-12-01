@@ -78,7 +78,7 @@ export interface PendingChange {
 }
 
 const APPROVAL_TTL_MS = 24 * 3600_000;
-const CHANGE_TOOLS = new Set(["create_folder", "write_text_file", "copy_file", "move_file", "add_record", "fill_word_form", "send_email", "post_to_group", "save_email_attachment"]);
+const CHANGE_TOOLS = new Set(["quant_edit_file", "create_folder", "write_text_file", "copy_file", "move_file", "add_record", "fill_word_form", "send_email", "post_to_group", "save_email_attachment"]);
 // Changes that may skip approval inside the records folder when config.recordsNeedApproval is false.
 // Changes that happen straight away when an approver asks for them.
 const APPROVER_ASKS_IS_YES = new Set(["post_to_group", "save_email_attachment"]);
@@ -180,6 +180,30 @@ const QUANT_TOOL_DEFS: Anthropic.Beta.BetaTool[] = [
       type: "object",
       properties: { sql: { type: "string" } },
       required: ["sql"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "quant_edit_file",
+    description:
+      "Propose a fix to a text file in the quant-platform folder (code, live/strategies.csv, settings other than paper/live ones, notes). Leo gets the change privately and it is written only if he replies YES; the old version is backed up. Prefer 'edits' (exact text to find, found once, and its replacement) for small fixes; 'content' replaces the whole file or creates a new one. Read the file first. Lines with PAPER_ONLY, SEND_ORDERS or the IB host/port/account can't be changed.",
+    input_schema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Relative to the quant-platform folder, e.g. live/strategies.csv" },
+        edits: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { find: { type: "string" }, replace: { type: "string" } },
+            required: ["find", "replace"],
+            additionalProperties: false,
+          },
+        },
+        content: { type: "string" },
+        reason: { type: "string", description: "What the fix does and why, in a sentence or two, for Leo." },
+      },
+      required: ["path", "reason"],
       additionalProperties: false,
     },
   },
@@ -447,12 +471,13 @@ Your mailbox (${mail.address}):
 function quantSection(quant?: Quant): string {
   if (!quant) return "";
   return `
-Leo's quant trading program (you oversee it, read-only):
+Leo's quant trading program (you oversee it):
 - The program is quant-platform (${quant.dir}): run_live.py trades the strategies in live\\strategies.csv on an Interactive Brokers *paper* account through IB Gateway (port 4002; the live Gateway on 4001 feeds the PMS and is not the program's). Each trading day it acts at 15:50 HK time, cancels anything unfilled at 15:58 and reconciles and reports at 16:15. It sends its alerts to the "East Eagle Quant Trading" group through you.
 - For any question about it (is it running, is IB connected, parameters, positions, P&L, drawdown, NetLiq or margin, orders, errors), check with your quant tools first: quant_status for the overview, then quant_records, quant_alerts, quant_oms_query or quant_files for detail. Say when the figures are from (records are end of day; a record from an earlier day is not today's).
 - Strategy parameters are the params column of live\\strategies.csv (a settings line like holding_days=20|stop_loss_atr=2); explain them plainly. The quant-platform skill, if you have it, explains the strategies, the OMS limits and the runner.
 - If the runner isn't running, isn't connected to the paper Gateway, or the records show a reconcile break or an error, say so plainly first.
-- You can only look. You can't place, change or cancel orders, change settings, start or stop the runner, or create the STOP file, and you must not try. If someone asks for that, tell them only Leo can, on the office PC. Leo's APPROVE/REJECT replies to approval requests are handled separately and still work.
+- You can propose fixes to its files with quant_edit_file (a bug in the code, a wrong parameter in live\\strategies.csv, a limit in settings.py). Read the file first, change as little as possible, and explain the fix in 'reason'. Leo approves each change privately with YES; until then nothing is changed, so say it is waiting for his approval. After an approved change, say what it takes effect on: code and settings.py changes need run_live.py restarted (Leo does that in PyCharm, best after 16:15); live\\strategies.csv is reloaded by the runner the next day. Edits are not committed to git, so mention that Leo should commit or report them to the quant-platform project.
+- You can't place, change or cancel orders, start or stop the runner, or change PAPER_ONLY, SEND_ORDERS or the IB host, port or account, and you must not try. If someone asks for that, tell them only Leo can, on the office PC. Leo's APPROVE/REJECT replies to approval requests are handled separately and still work.
 `;
 }
 
@@ -578,7 +603,7 @@ export class Assistant {
       result = await this.applyChange(change);
       this.audit.record("change_applied", { ...who, code: change.code, tool: change.tool, input: change.input, result });
     } catch (err) {
-      const message = err instanceof DriveError || err instanceof MailError ? err.message : String(err);
+      const message = err instanceof DriveError || err instanceof MailError || err instanceof QuantError ? err.message : String(err);
       this.audit.record("change_failed", { ...who, code: change.code, tool: change.tool, input: change.input, error: message });
       await this.notifyChat(change, `${name} approved the change, but it failed: ${message}`);
       return `Approved ${change.code}, but it failed: ${message}`;
@@ -590,6 +615,11 @@ export class Assistant {
   private async applyChange(change: PendingChange): Promise<string> {
     const i = change.input;
     switch (change.tool) {
+      case "quant_edit_file": {
+        if (!this.quant) throw new DriveError("The quant trading program isn't set up on this computer.");
+        const r = this.quant.applyEdit({ path: i.path, content: i.content, edits: i.edits });
+        return `Changed quant-platform\\${r.path}${r.backup ? ` (old version kept as ${r.backup})` : ""}`;
+      }
       case "create_folder":
         return `Created folder ${await this.drive.createFolder(String(i.folder))}`;
       case "write_text_file":
@@ -956,6 +986,15 @@ export class Assistant {
     msg: Incoming,
     who: Record<string, string>,
   ): Promise<{ content: string; is_error?: boolean }> {
+    if (tool === "quant_edit_file") {
+      if (!this.quant) return { content: "The quant trading program isn't set up on this computer.", is_error: true };
+      if (!this.canReadQuant(msg)) return { content: `Not allowed: ${msg.senderName} can't ask about the quant trading program.`, is_error: true };
+      try {
+        this.quant.prepareEdit({ path: input.path, content: input.content, edits: input.edits });
+      } catch (err) {
+        return { content: err instanceof QuantError ? err.message : String(err), is_error: true };
+      }
+    }
     if (tool === "post_to_group") {
       if (!this.messenger.findGroup) return { content: "Posting to other groups isn't available.", is_error: true };
       if (msg.scheduled) return { content: "A scheduled task can only post in its own chat.", is_error: true };
@@ -1016,7 +1055,7 @@ export class Assistant {
     this.pending.set(code, change);
     this.audit.record("change_requested", { ...who, code, tool, input });
     const request =
-      `*Approval needed (${code})*\n${msg.senderName} in "${msg.chatName}" asked me to make this change to the drive:\n\n${summary}` +
+      `*Approval needed (${code})*\n${msg.senderName} in "${msg.chatName}" asked me to make this change${tool === "quant_edit_file" ? " to the quant trading program" : " to the drive"}:\n\n${summary}` +
       `\n\nReply *YES ${code}* to approve or *NO ${code}* to reject.`;
     for (const phone of this.config.approvers) await this.messenger.sendText(`${phone}@s.whatsapp.net`, request);
     return {
@@ -1027,6 +1066,14 @@ export class Assistant {
 
 export function describeChange(tool: string, i: Record<string, any>): string {
   switch (tool) {
+    case "quant_edit_file": {
+      const head = `Change quant-platform file: ${i.path}\nWhy: ${i.reason ?? "(no reason given)"}`;
+      if (i.edits?.length) {
+        return `${head}\n\n${(i.edits as any[]).map((e, n) => `Edit ${n + 1}\nOld:\n${String(e.find).slice(0, 1200)}\nNew:\n${String(e.replace).slice(0, 1200)}`).join("\n\n")}`.slice(0, 3800);
+      }
+      const c = String(i.content ?? "");
+      return `${head}\nReplace the whole file (${c.length} characters):\n${c.slice(0, 1500)}${c.length > 1500 ? "\n..." : ""}`;
+    }
     case "create_folder":
       return `Create folder: ${i.folder}`;
     case "write_text_file": {

@@ -2,9 +2,11 @@
 // is the live runner up, is it connected to the paper IB Gateway, its settings, the live strategy list,
 // the latest daily records (books vs IB, account), the OMS database and the program's WhatsApp alerts.
 //
-// Nothing here can place, change or cancel an order, or change a file: files are only read, the OMS
-// database is opened read-only and only SELECT queries are run, and the only commands run are
-// "netstat" and "tasklist", which just list connections and processes.
+// Nothing here can place, change or cancel an order. The OMS database is opened read-only and only SELECT
+// queries are run, and the only commands run are "netstat" and "tasklist", which just list connections and
+// processes. Text files in the folder can be changed with prepareEdit/applyEdit, which the assistant only
+// calls after Leo's YES; the old version is kept in live\eileen-backups. Lines about paper/live trading
+// (PAPER_ONLY, SEND_ORDERS, IB host/port/account, live ports) can never be changed this way.
 
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -28,6 +30,16 @@ const TEXT_EXT = new Set([".py", ".csv", ".json", ".md", ".txt", ".toml", ".bat"
 // Never shown: secrets (hkfdb token), the environment, git internals, caches and bulky data.
 const HIDDEN = new Set(["local_settings.py", ".env", ".git", ".venv", "venv", "__pycache__", ".idea", ".pytest_cache", "node_modules"]);
 const SETTINGS_SHOWN = ["PAPER_ONLY", "SEND_ORDERS", "KILL_SWITCH", "IB_HOST", "IB_PORT", "IB_CLIENT_ID", "IB_ACCOUNT", "IB_MARKET_DATA_TYPE", "ALERT_TO", "APPROVER", "BORROW_RATE", "PORTFOLIO_CAPITAL_USD"];
+
+// Leo's standing rule: paper only and no orders sent until he changes these himself.
+const PROTECTED = /\b(PAPER_ONLY|SEND_ORDERS|IB_PORT|IB_HOST|IB_ACCOUNT|allow_live|4001|7496)\b/i;
+const MAX_EDIT_CHARS = 200_000;
+
+export interface QuantEdit {
+  path: string;
+  content?: string; // the whole new file
+  edits?: { find: string; replace: string }[]; // or exact replacements, each found exactly once
+}
 
 /** Parses CSV text (quoted fields, commas and newlines inside quotes) into rows of objects keyed by the header. */
 export function parseCsv(text: string): Record<string, string>[] {
@@ -356,5 +368,58 @@ export class Quant {
       text: part,
       ...(start + MAX_READ_CHARS < text.length ? { truncated: true, next_start_char: start + MAX_READ_CHARS, total_chars: text.length } : {}),
     };
+  }
+
+  /** Checks a proposed change and works out the new text, without writing anything. */
+  prepareEdit(edit: QuantEdit): { full: string; rel: string; before: string | undefined; after: string } {
+    const rel = String(edit.path ?? "").trim();
+    if (!rel) throw new QuantError("Give the file's path, relative to the quant-platform folder.");
+    const full = this.resolveInside(rel);
+    if (!TEXT_EXT.has(path.extname(full).toLowerCase())) throw new QuantError("Only text files (.py, .csv, .json, .md, .txt ...) can be changed.");
+    const back = path.relative(this.dir, full).split(/[\\/]/);
+    if (back[0] === "live" && back[1] === "eileen-backups") throw new QuantError("Backups can't be changed.");
+    const before = this.readText(full);
+    let after: string;
+    if (edit.edits?.length) {
+      if (before === undefined) throw new QuantError(`No file ${rel} to edit.`);
+      after = before;
+      for (const e of edit.edits) {
+        const find = String(e.find ?? "");
+        if (!find) throw new QuantError("Each edit needs the exact text to find.");
+        const n = after.split(find).length - 1;
+        if (n !== 1) throw new QuantError(n === 0 ? `Text not found in ${rel}: "${find.slice(0, 80)}"` : `Text found ${n} times in ${rel}; give more of it so it is unique: "${find.slice(0, 80)}"`);
+        after = after.replace(find, () => String(e.replace ?? ""));
+      }
+    } else if (typeof edit.content === "string") {
+      after = edit.content;
+    } else throw new QuantError("Give either the new content or a list of edits.");
+    if (after.length > MAX_EDIT_CHARS) throw new QuantError("The new file is too large.");
+    if (after === before) throw new QuantError("That changes nothing.");
+    const oldLines = new Set((before ?? "").split(/\r?\n/));
+    const newLines = new Set(after.split(/\r?\n/));
+    const changed = [...[...oldLines].filter((l) => !newLines.has(l)), ...[...newLines].filter((l) => !oldLines.has(l))];
+    const bad = changed.find((l) => PROTECTED.test(l));
+    if (bad) {
+      throw new QuantError(`Not allowed: this would change a paper/live trading line ("${bad.trim().slice(0, 80)}"). PAPER_ONLY, SEND_ORDERS and the IB host, port and account are changed only by Leo himself on the PC.`);
+    }
+    return { full, rel, before, after };
+  }
+
+  /** Writes an approved change, keeping the old version in live\eileen-backups. Returns the backup path. */
+  applyEdit(edit: QuantEdit, stamp = new Date()): { path: string; backup?: string } {
+    const { full, rel, before, after } = this.prepareEdit(edit);
+    let backup: string | undefined;
+    if (before !== undefined) {
+      const dir = this.live("eileen-backups");
+      fs.mkdirSync(dir, { recursive: true });
+      const t = stamp.toISOString().replace(/[-:]/g, "").replace(/\..*/, "");
+      backup = path.join(dir, `${rel.replace(/[\\/:]/g, "__")}.${t}.bak`);
+      fs.copyFileSync(full, backup);
+    }
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    const tmp = `${full}.eileen.tmp`;
+    fs.writeFileSync(tmp, after, "utf8");
+    fs.renameSync(tmp, full);
+    return { path: rel, backup: backup && path.relative(this.dir, backup) };
   }
 }
