@@ -3,6 +3,7 @@ import path from "node:path";
 import { validateSchedules, type Schedule } from "./schedule.js";
 import type { SkillsConfig } from "./skills.js";
 import type { EmailAlertConfig } from "./mailbox.js";
+import { GIVEUP_DEFAULTS, type GiveupConfig } from "./giveups.js";
 
 export interface DriveRoot {
   name: string; // what staff and Claude call it, e.g. "X drive"
@@ -42,6 +43,9 @@ export interface Config {
   emailAttachmentsFolder: string;
   // Tell someone (or a group) when new email arrives. Needs EMAIL_APP_PASSWORD and IMAP on.
   emailAlerts: EmailAlertConfig;
+  // Cantor give-up confirmations: watch a Gmail label (push), save them to the middle-office inbox, run the trade
+  // book and IB upload scripts, and upload to IB's FTP on an approver's APPROVE. Empty label turns it off.
+  cantorGiveups: GiveupConfig;
   // Folder for records (attendance logs, filled forms).
   recordsFolder: string;
   // When false, adding records and saving new filled forms inside recordsFolder doesn't need an approver's YES.
@@ -87,6 +91,7 @@ const DEFAULTS: Omit<Config, "staff" | "approvers"> = {
   emailReaders: [],
   emailAttachmentsFolder: "",
   emailAlerts: { to: "", from: [], subjectContains: [], everyMinutes: 5 },
+  cantorGiveups: GIVEUP_DEFAULTS,
   recordsFolder: "",
   recordsNeedApproval: true,
   pmsUrl: "http://127.0.0.1:8765",
@@ -113,6 +118,8 @@ export function loadConfig(file = "config.json"): Config {
   config.emailReaders = config.emailReaders.length ? config.emailReaders.map(digitsOnly) : config.approvers;
   config.emailAlerts = { ...DEFAULTS.emailAlerts, ...config.emailAlerts };
   config.emailAlerts.everyMinutes = Math.max(1, Number(config.emailAlerts.everyMinutes) || 5);
+  config.cantorGiveups = { ...GIVEUP_DEFAULTS, ...config.cantorGiveups };
+  config.cantorGiveups.checkEveryMinutes = Math.max(5, Number(config.cantorGiveups.checkEveryMinutes) || 30);
   config.triggerWords = config.triggerWords.map((w) => w.toLowerCase().replace(/^@/, ""));
   config.dataDir = path.resolve(config.dataDir);
   config.logDir = path.resolve(config.logDir);

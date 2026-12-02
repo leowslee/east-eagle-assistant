@@ -44,6 +44,7 @@ function config(root: string): Config {
     emailReaders: ["85290000001"],
     emailAttachmentsFolder: path.join(root, "Trading", "Email"),
     emailAlerts: { to: "", from: [], subjectContains: [], everyMinutes: 5 },
+    cantorGiveups: { label: "", to: "", middleOfficeDir: "", uploadDir: "", python: "python", checkEveryMinutes: 30 },
     recordsFolder: path.join(root, "Records"),
     recordsNeedApproval: true,
     pmsUrl: "",

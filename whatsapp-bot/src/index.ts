@@ -22,6 +22,7 @@ import { Drive } from "./drive.js";
 import { configKey, dueSchedules, hkParts, isDue, TaskStore, type Timing } from "./schedule.js";
 import { extractText, findStaff, groupAllowed, isAddressedToBot, stripAddress, userPart } from "./route.js";
 import { SmtpMailer } from "./email.js";
+import { CantorGiveups, GiveupWatch, ImapLabelWatcher, parseGiveupDecision } from "./giveups.js";
 import { alertMatches, alertText, ImapMailReader, MailStateFile } from "./mailbox.js";
 import { isApprovalRequest, OrderBook, parseOrderDecision } from "./inbox.js";
 import { Outbox } from "./outbox.js";
@@ -68,6 +69,11 @@ if (mailReader) {
   const who = config.emailReaders.map((p) => findStaff(config, p)?.name ?? p).join(", ") || "nobody";
   console.log(`Email inbox: ${config.emailFrom} (read-only), for ${who}${config.emailAlerts.to ? `; new-mail alerts to ${config.emailAlerts.to}` : ""}`);
 }
+
+// Cantor give-up confirmations, pushed by Gmail over IMAP (see giveups.ts). Needs the same app password.
+const giveups =
+  config.cantorGiveups.label && mailReader ? new CantorGiveups(config.cantorGiveups, path.join(config.dataDir, "giveups.json"), audit) : undefined;
+if (config.cantorGiveups.label && !giveups) console.warn("Cantor give-ups are off: they need emailFrom in config.json and EMAIL_APP_PASSWORD in .env.");
 
 const skills = new Skills(config.skills);
 if (config.skills.dir) console.log(`Skills: ${skills.list.map((s) => s.name).join(", ") || "none found"} (from ${config.skills.dir})`);
@@ -177,12 +183,35 @@ async function handleOrderDecision(
   return true;
 }
 
+/** "APPROVE C1234" / "REJECT C1234" for an IB give-up upload, in a private chat. Only approvers (Leo) decide. */
+async function handleGiveupDecision(msg: WAMessage, chatId: string, d: { code: string; decision: "approve" | "reject" }): Promise<void> {
+  if (!giveups) return;
+  const phone = await senderPhone(msg);
+  const staff = findStaff(config, phone);
+  const reply = (text: string) => sock.sendMessage(chatId, { text }, { quoted: msg });
+  if (!phone || !config.approvers.includes(phone)) {
+    audit.record("giveup_decision_refused", { ...d, chatId, phone, pushName: msg.pushName });
+    const names = config.approvers.map((p) => findStaff(config, p)?.name ?? p).join(" or ");
+    if (staff) await reply(`Only ${names} can approve IB give-up uploads.`);
+    return;
+  }
+  const who = staff?.name ?? phone;
+  audit.record("giveup_decision", { ...d, from: who });
+  if (d.decision === "approve" && giveups.pendingCodes.includes(d.code)) await reply(`Uploading ${d.code} to IB's FTP...`);
+  const text = await giveups.decide(d.code, d.decision, who);
+  await reply(text);
+}
+
 async function onMessage(msg: WAMessage): Promise<void> {
   const chatId = msg.key.remoteJid;
   if (!chatId || msg.key.fromMe || isJidBroadcast(chatId) || chatId.endsWith("@newsletter") || !msg.message) return;
   const isGroup = Boolean(isJidGroup(chatId));
   const parsed = extractText(msg.message);
   const bot = { ids: [sock.user?.id, sock.user?.lid].filter((x): x is string => Boolean(x)) };
+
+  // APPROVE/REJECT C1234 for a Cantor give-up upload: private chats only.
+  const giveup = giveups && !isGroup ? parseGiveupDecision(parsed.text) ?? parseGiveupDecision(stripAddress(parsed.text, bot, config)) : undefined;
+  if (giveup) return handleGiveupDecision(msg, chatId, giveup);
 
   // APPROVE/REJECT for the trading program counts in the trading group even without "Eileen" in front.
   const order = parseOrderDecision(parsed.text) ?? (isGroup ? parseOrderDecision(stripAddress(parsed.text, bot, config)) : undefined);
@@ -385,6 +414,34 @@ function startMailAlerts(): void {
   setInterval(check, alert.everyMinutes * 60_000);
 }
 
+// Cantor give-ups: Gmail pushes new confirmations over a connection kept open on the label. Started at once, not
+// on the WhatsApp connection, so confirmations are saved and booked even while WhatsApp is down; the report to
+// Leo waits in data\giveups.json until WhatsApp is back.
+let giveupWatchStarted = false;
+function startGiveupWatch(): void {
+  if (giveupWatchStarted || !giveups || !mailReader) return;
+  giveupWatchStarted = true;
+  const cfg = config.cantorGiveups;
+  const person = (cfg.to && config.staff.find((s) => sameName(s.name, cfg.to))) || findStaff(config, config.approvers[0]);
+  if (!person) {
+    console.warn(`Cantor give-ups are off: no staff member called "${cfg.to}" and no approver on the staff list.`);
+    return;
+  }
+  const chatId = `${person.phone}@s.whatsapp.net`;
+  const watcher = new ImapLabelWatcher(config.emailFrom, process.env.EMAIL_APP_PASSWORD ?? "", cfg.label);
+  const watch = new GiveupWatch(giveups, watcher, {
+    async send(text) {
+      if (!sock?.user) throw new Error("WhatsApp is not connected");
+      await sock.sendMessage(chatId, { text });
+    },
+    audit,
+    log: (text) => console.warn(text),
+  }, cfg.checkEveryMinutes);
+  const approvers = config.approvers.map((p) => findStaff(config, p)?.name ?? p).join(", ");
+  console.log(`Cantor give-ups: watching Gmail label "${cfg.label}" in ${config.emailFrom} (push); reports to ${person.name}; IB FTP upload on APPROVE from ${approvers}.`);
+  watch.start();
+}
+
 // The WhatsApp Web version to announce. WhatsApp turns away out-of-date versions with error 405 and no QR code,
 // so ask WhatsApp itself (web.whatsapp.com) first. The Baileys repo's number can lag behind (1 Dec 2026 outage).
 async function whatsAppVersion(): Promise<[number, number, number]> {
@@ -449,3 +506,4 @@ connect().catch((err) => {
   console.error(err);
   process.exit(1);
 });
+startGiveupWatch();
