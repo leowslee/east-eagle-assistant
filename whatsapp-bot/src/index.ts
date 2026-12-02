@@ -414,7 +414,9 @@ function startMailAlerts(): void {
   setInterval(check, alert.everyMinutes * 60_000);
 }
 
-// Cantor give-ups: Gmail pushes new confirmations over a connection kept open on the label.
+// Cantor give-ups: Gmail pushes new confirmations over a connection kept open on the label. Started at once, not
+// on the WhatsApp connection, so confirmations are saved and booked even while WhatsApp is down; the report to
+// Leo waits in data\giveups.json until WhatsApp is back.
 let giveupWatchStarted = false;
 function startGiveupWatch(): void {
   if (giveupWatchStarted || !giveups || !mailReader) return;
@@ -469,7 +471,6 @@ async function connect(): Promise<void> {
       startScheduler();
       startOutbox();
       startMailAlerts();
-      startGiveupWatch();
     }
     if (connection === "close") {
       const code = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
@@ -505,3 +506,4 @@ connect().catch((err) => {
   console.error(err);
   process.exit(1);
 });
+startGiveupWatch();
