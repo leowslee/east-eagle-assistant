@@ -85,7 +85,7 @@ const APPROVER_ASKS_IS_YES = new Set(["post_to_group", "save_email_attachment"])
 const RECORD_TOOLS = new Set(["add_record", "fill_word_form"]);
 const TASK_TOOLS = new Set(["schedule_task", "list_scheduled_tasks", "cancel_scheduled_task"]);
 const MAIL_TOOLS = new Set(["search_email", "read_email", "email_attachment"]);
-const QUANT_TOOLS = new Set(["quant_status", "quant_records", "quant_alerts", "quant_oms_query", "quant_files"]);
+const QUANT_TOOLS = new Set(["quant_status", "quant_positions", "quant_records", "quant_alerts", "quant_oms_query", "quant_files"]);
 const FOLDER_PROP = { type: "string", enum: ["inbox", "all", "sent"], description: "inbox (default), all (All Mail, including archived) or sent." } as const;
 
 // Anthropic-hosted web tools: they run on Anthropic's side, so there is nothing to execute here.
@@ -146,6 +146,16 @@ const QUANT_TOOL_DEFS: Anthropic.Beta.BetaTool[] = [
     description:
       "Check Leo's quant trading program (run_live.py, paper trading on IB) right now: whether the live runner is running and connected to the paper IB Gateway, whether the Gateway is up, the manual stop, key settings (PAPER_ONLY, SEND_ORDERS, KILL_SWITCH, IB port), the live strategy list, the latest daily records (strategy P&L and drawdown, IB account, IB positions), today's OMS orders and risk events, and the latest alerts. Start here for any question about the program.",
     input_schema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "quant_positions",
+    description:
+      "What the quant trading portfolio holds: live\\positions.json, written by run_live.py after 15:50 HK (stage 'targets') and 16:15 HK (stage 'close') each trading day. Per stock: target_qty (what the strategies want), books_qty (filled for them in the OMS), ib_qty (what the IB paper account holds), books_minus_ib, value_usd and pct_of_nav; per strategy: target_qty, book_qty and last_signal; the account (NetLiq, margin use), gross/net USD and % of NetLiq, and whether the books match IB (reconciled, reconcile_breaks). While orders_sent is false (SEND_ORDERS off) nothing is traded: the targets are the positions the portfolio would hold, and books and IB are empty. Leave out date for the latest; a date gives that day's saved copy.",
+    input_schema: {
+      type: "object",
+      properties: { date: { type: "string", description: "YYYY-MM-DD" } },
+      additionalProperties: false,
+    },
   },
   {
     name: "quant_records",
@@ -473,9 +483,10 @@ function quantSection(quant?: Quant): string {
   return `
 Leo's quant trading program (you oversee it):
 - The program is quant-platform (${quant.dir}): run_live.py trades the strategies in live\\strategies.csv on an Interactive Brokers *paper* account through IB Gateway (port 4002; the live Gateway on 4001 feeds the PMS and is not the program's). Each trading day it acts at 15:50 HK time, cancels anything unfilled at 15:58 and reconciles and reports at 16:15. It sends its alerts to the "East Eagle Quant Trading" group through you.
-- For any question about it (is it running, is IB connected, parameters, positions, P&L, drawdown, NetLiq or margin, orders, errors), check with your quant tools first: quant_status for the overview, then quant_records, quant_alerts, quant_oms_query or quant_files for detail. Say when the figures are from (records are end of day; a record from an earlier day is not today's).
+- For any question about it (is it running, is IB connected, parameters, positions, P&L, drawdown, NetLiq or margin, orders, errors), check with your quant tools first: quant_status for the overview, quant_positions for what the portfolio holds (per stock and per strategy, and whether it matches IB), then quant_records, quant_alerts, quant_oms_query or quant_files for detail. Say when the figures are from (records are end of day; a record from an earlier day is not today's).
 - Strategy parameters are the params column of live\\strategies.csv (a settings line like holding_days=20|stop_loss_atr=2); explain them plainly. The quant-platform skill, if you have it, explains the strategies, the OMS limits and the runner.
-- If the runner isn't running, isn't connected to the paper Gateway, or the records show a reconcile break or an error, say so plainly first.
+- When asked what the quant portfolio holds, use quant_positions. Give the time and stage of the file, and say plainly whether orders are being sent: while orders_sent is false, the quantities are what the portfolio *would* hold, not real positions. List stocks with quantity, USD value and % of NetLiq, then gross and net exposure. If reconciled is false, name the stocks in reconcile_breaks first.
+- If the runner isn't running, isn't connected to the paper Gateway, or the records or positions show a reconcile break or an error, say so plainly first.
 - You can propose fixes to its files with quant_edit_file (a bug in the code, a wrong parameter in live\\strategies.csv, a limit in settings.py). Read the file first, change as little as possible, and explain the fix in 'reason'. Leo approves each change privately with YES; until then nothing is changed, so say it is waiting for his approval. After an approved change, say what it takes effect on: code and settings.py changes need run_live.py restarted (Leo does that in PyCharm, best after 16:15); live\\strategies.csv is reloaded by the runner the next day. Edits are not committed to git, so mention that Leo should commit or report them to the quant-platform project.
 - You can't place, change or cancel orders, start or stop the runner, or change PAPER_ONLY, SEND_ORDERS or the IB host, port or account, and you must not try. If someone asks for that, tell them only Leo can, on the office PC. Leo's APPROVE/REJECT replies to approval requests are handled separately and still work.
 `;
@@ -842,6 +853,9 @@ export class Assistant {
       switch (name) {
         case "quant_status":
           output = await this.quant.status();
+          break;
+        case "quant_positions":
+          output = this.quant.positions(input.date ? String(input.date) : undefined);
           break;
         case "quant_records":
           output = this.quant.records(input.date ? String(input.date) : undefined);
